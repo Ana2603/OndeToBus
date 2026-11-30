@@ -269,7 +269,7 @@ def _worker():
             if _ROUTES.get(key, {}).get("ready"):
                 continue
             dr = _drawn()
-            if key in dr and key not in {v.get("frame") for v in dr.values()}:
+            if key in dr and not dr[key].get("snap"):
                 continue                     # já tem rota gravada: não perde tempo geocodificando
             try:
                 _build_route(key, r)
@@ -440,11 +440,11 @@ def _length(p):
     return sum(_hav(a, b) for a, b in zip(p, p[1:]))
 
 
-def _dtmap(old, cell=15, margin=2000):
-    """Mapa de distância (em células) até a rota de referência, para comparar posições rapidamente."""
+def _dtmap(olds, cell=15, margin=2000):
+    """Mapa de distância (em células) até as rotas de referência, para comparar posições rapidamente."""
     ky = 111320.0
-    kx = ky * math.cos(math.radians(old[0][0]))
-    pts = [(q[1] * kx, q[0] * ky) for q in _densify(old, cell)]
+    kx = ky * math.cos(math.radians(olds[0][0][0]))
+    pts = [(q[1] * kx, q[0] * ky) for o in olds for q in _densify(o, cell)]
     minx = min(x for x, _ in pts) - margin
     miny = min(y for _, y in pts) - margin
     W = int((max(x for x, _ in pts) + margin - minx) / cell) + 1
@@ -494,13 +494,14 @@ def _apply(path, tf):
              tf["c"][1] + ((q[1] - tf["c"][1]) * tf["f"] * kx + tf["dx"]) / kx] for q in path]
 
 
-def _align(path, old):
+def _align(paths, olds):
     """Acha escala + deslocamento (sem girar) que encaixam o desenho nas ruas da rota automática
     (OSRM = em cima das ruas reais). Só confia nos trechos parecidos: usa os 55% de pontos mais
     próximos. Devolve (transformação, erro médio em metros)."""
-    d, (minx, miny, W, H, cell, kx, ky) = _dtmap(old)
-    c = [sum(q[0] for q in path) / len(path), sum(q[1] for q in path) / len(path)]
-    mine = [((q[1] - c[1]) * kx, (q[0] - c[0]) * ky) for q in _densify(path, 40)]
+    d, (minx, miny, W, H, cell, kx, ky) = _dtmap(olds)
+    allp = [q for p in paths for q in p]
+    c = [sum(q[0] for q in allp) / len(allp), sum(q[1] for q in allp) / len(allp)]
+    mine = [((q[1] - c[1]) * kx, (q[0] - c[0]) * ky) for p in paths for q in _densify(p, 40)]
     cx, cy = c[1] * kx - minx, c[0] * ky - miny
     k = max(1, int(len(mine) * 0.55))
 
@@ -560,77 +561,99 @@ def _cache_put(k, v):
         pass
 
 
-def _shift_for(fkey, fpath):
-    """Transformação (escala + deslocamento) que encaixa o desenho nas ruas reais.
-    Calculada uma vez com a rota automática (OSRM) da moldura; vale para todas as rotas dela."""
-    sig = _md5(fpath)
+def _group(fkey):
+    return [k for k, v in _drawn().items() if k == fkey or v.get("frame") == fkey]
+
+
+def _shift_for(fkey):
+    """Transformação (escala + deslocamento) que encaixa os desenhos nas ruas reais.
+    Calculada uma vez, comparando com as rotas automáticas (OSRM, em cima das ruas) da moldura."""
+    drawn = _drawn()
+    keys = _group(fkey)
+    mine = [drawn[k]["path"] for k in keys]
+    sig = _md5(mine)
     with _LOCK:
-        c = _SHIFT.get(fkey) or _cache_read().get("shift2:" + fkey)
+        c = _SHIFT.get(fkey) or _cache_read().get("shift3:" + fkey)
         if c and c.get("sig") == sig:
             _SHIFT[fkey] = c
-            return c.get("tf")
-        for _ in range(90):                       # espera a rota automática ficar pronta (até ~3 min)
-            if _ROUTES.get(fkey, {}).get("ready"):
+            return c.get("tf"), c.get("info", "")
+        for _ in range(90):                       # espera as rotas automáticas (até ~3 min)
+            if all(_ROUTES.get(k, {}).get("ready") for k in keys):
                 break
             time.sleep(2)
-        old = _ROUTES.get(fkey, {}).get("path") or []
-        tf = None
-        if len(old) > 5:
-            tf, err = _align(fpath, old)
+        olds = [_ROUTES[k]["path"] for k in keys if len(_ROUTES.get(k, {}).get("path") or []) > 5]
+        tf, info = None, "sem referência"
+        if olds:
+            tf, err = _align(mine, olds)
+            info = f"alinhado (erro {err:.0f} m, escala x{tf['f']:.2f})"
             if err > 30:
                 print("alinhamento ruim, mantendo posição original")
-                tf = None
-            c = {"sig": sig, "tf": tf}
-            _SHIFT[fkey] = c
-            _cache_put("shift2:" + fkey, c)
-        return tf
+                tf, info = None, f"alinhamento ruim ({err:.0f} m)"
+        c = {"sig": sig, "tf": tf, "info": info}
+        _SHIFT[fkey] = c
+        _cache_put("shift3:" + fkey, c)
+        return tf, info
 
 
-def _publish(key, sig, path):
+def _publish(key, sig, path, info=""):
     rev = (_SNAP.get(key) or {}).get("rev", 0) + 1
-    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": True}
+    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": True, "info": info}
     return rev
 
 
+def _match_chunk(chunk, radius):
+    coords = ";".join(f"{p[1]:.6f},{p[0]:.6f}" for p in chunk)
+    url = ("https://router.project-osrm.org/match/v1/driving/" + coords +
+           "?geometries=geojson&overview=full&gaps=ignore&radiuses=" + ";".join([str(radius)] * len(chunk)))
+    j = _get(url)
+    if j.get("code") != "Ok":
+        return None
+    out = []
+    for m in j["matchings"]:
+        out.extend([c[1], c[0]] for c in m["geometry"]["coordinates"])
+    return out
+
+
 def _snap_job(key, d, sig):
-    drawn = _drawn()
-    path = d["path"]
+    path, info = d["path"], "sem alinhamento"
     try:
-        fkey = d.get("frame") or key
-        fpath = (drawn.get(fkey) or d)["path"]
-        tf = _shift_for(fkey, fpath)
+        tf, info = _shift_for(d.get("frame") or key)
         if tf:
             path = _apply(path, tf)
-            _publish(key, sig, path)              # já mostra o desenho alinhado
+        _publish(key, sig, path, info)            # já mostra o desenho (alinhado, se deu)
         raw = _densify(path)
-        out = []
-        for i in range(0, len(raw) - 1, 80):
-            chunk = raw[i:i + 81]
+        final, good, total = [], 0, 0
+        for i in range(0, len(raw) - 1, 60):
+            chunk = raw[i:i + 61]
             if len(chunk) < 2:
                 break
-            coords = ";".join(f"{p[1]:.6f},{p[0]:.6f}" for p in chunk)
-            url = ("https://router.project-osrm.org/match/v1/driving/" + coords +
-                   "?geometries=geojson&overview=full&gaps=ignore&radiuses=" + ";".join(["45"] * len(chunk)))
-            j = _get(url)
-            if j.get("code") != "Ok":
-                raise ValueError(j.get("code"))
-            for m in j["matchings"]:
-                out.extend([c[1], c[0]] for c in m["geometry"]["coordinates"])
-        # conferência: só vale se ficou perto do desenho e sem desvios longos
-        ok = len(out) > 2 and 0.85 <= _length(out) / max(_length(raw), 1) <= 1.3
-        if ok:
-            ok = max(_dist_to(raw, q) for q in out[::3]) <= 90
-        final = out if ok else path
+            total += 1
+            res = None
+            for radius in (40, 80):               # tenta colar; se não passar na conferência, tenta mais folga
+                try:
+                    out = _match_chunk(chunk, radius)
+                except Exception as e:
+                    print("osrm:", e)
+                    out = None
+                if out and len(out) > 2 and 0.85 <= _length(out) / max(_length(chunk), 1) <= 1.35 \
+                        and max(_dist_to(chunk, q) for q in out[::2]) <= 70:
+                    res = out
+                    break
+            if res:
+                good += 1
+            final.extend(res or chunk)            # trecho que não colou fica como o desenho
+        info += f" · {good}/{total} trechos colados nas ruas"
+        path = final or path
     except Exception as e:
         print("encaixe falhou:", key, e)
-        final = path
+        info += " · não colou nas ruas"
     rev = (_SNAP.get(key) or {}).get("rev", 0) + 1
-    _SNAP[key] = {"sig": sig, "path": final, "rev": rev, "busy": False}
-    _cache_put(key, {"sig": sig, "path": final, "rev": rev})
+    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": False, "info": info}
+    _cache_put(key, {"sig": sig, "path": path, "rev": rev, "info": info})
 
 
 def _snapped(key, d):
-    """(caminho, revisão). Mostra o desenho na hora; o encaixe nas ruas chega depois, em segundo plano."""
+    """(caminho, revisão, info). Mostra o desenho na hora; o encaixe nas ruas chega depois, em segundo plano."""
     sig = _md5(d["path"])
     st = _SNAP.get(key)
     if st is None:
@@ -638,10 +661,10 @@ def _snapped(key, d):
         if c and c.get("sig") == sig:
             st = _SNAP[key] = {**c, "busy": False}
     if st and st.get("sig") == sig:
-        return st["path"], st.get("rev", 0)
-    _SNAP[key] = {"sig": sig, "path": d["path"], "rev": 0, "busy": True}
+        return st["path"], st.get("rev", 0), st.get("info", "")
+    _SNAP[key] = {"sig": sig, "path": d["path"], "rev": 0, "busy": True, "info": "ajustando…"}
     threading.Thread(target=_snap_job, args=(key, d, sig), daemon=True).start()
-    return d["path"], 0
+    return d["path"], 0, "ajustando…"
 
 
 def line_routes(line):
@@ -651,12 +674,12 @@ def line_routes(line):
         key = f'{line["id"]}-{i}'
         c = _ROUTES.get(key, {})
         d = _drawn().get(key)
-        rev = 0
+        rev, info = 0, ""
         if d and len(d.get("path", [])) >= 2:                 # rota gravada em rotas_desenhadas.json
             c = {"ready": True}
             stops = d.get("stops", [])
             if d.get("snap"):
-                path, rev = _snapped(key, d)
+                path, rev, info = _snapped(key, d)
                 if len(stops) >= 2:                           # as paradas acompanham as pontas da rota
                     stops = [dict(stops[0], lat=path[0][0], lng=path[0][1]),
                              dict(stops[-1], lat=path[-1][0], lng=path[-1][1])]
@@ -672,6 +695,7 @@ def line_routes(line):
             "stops": stops,
             "ready": bool(c.get("ready")),
             "rev": rev,
+            "info": info,
         })
     return out
 
