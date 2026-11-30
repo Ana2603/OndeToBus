@@ -597,74 +597,190 @@ def _shift_for(fkey):
 
 def _publish(key, sig, path, info=""):
     rev = (_SNAP.get(key) or {}).get("rev", 0) + 1
-    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": True, "info": info}
+    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": True, "info": info, "ok": False, "retry": 1e18}
     return rev
 
 
-def _match_chunk(chunk, radius):
-    coords = ";".join(f"{p[1]:.6f},{p[0]:.6f}" for p in chunk)
-    url = ("https://router.project-osrm.org/match/v1/driving/" + coords +
-           "?geometries=geojson&overview=full&gaps=ignore&radiuses=" + ";".join([str(radius)] * len(chunk)))
-    j = _get(url)
-    if j.get("code") != "Ok":
-        return None
-    out = []
-    for m in j["matchings"]:
-        out.extend([c[1], c[0]] for c in m["geometry"]["coordinates"])
+# --- Encaixe nas ruas por ROTEAMENTO (OSRM /route) ---------------------------
+# O desenho só tem os "cantos" do trajeto, com retas longas entre eles. Em vez de
+# colar pontos da reta nas ruas (o que falha e deixava a reta crua no mapa), o
+# servidor pede ao OSRM a rota pelas ruas passando pelos cantos (+ pontos
+# intermediários nas retas longas, para não fugir do traçado), confere se o
+# resultado ficou perto do desenho e só então o usa.
+OSRM_URL = os.environ.get("OSRM_URL", "https://router.project-osrm.org").rstrip("/")
+SNAP_V = 4            # mude para forçar recalcular o encaixe (invalida snap_cache.json)
+ALIGN = os.environ.get("ONDETOBUS_ALIGN", "0") == "1"   # alinhamento global antigo (opcional)
+GAP = 300             # m: distância máxima entre pontos de passagem numa reta longa
+WIN = 14              # pontos de passagem por requisição ao OSRM
+
+
+def _sig(d):
+    return _md5([SNAP_V, d["path"]])
+
+
+def _route_osrm(pts, radii, straight):
+    coords = ";".join(f"{p[1]:.6f},{p[0]:.6f}" for p in pts)
+    url = (f"{OSRM_URL}/route/v1/driving/{coords}?geometries=geojson&overview=full&steps=false"
+           f"&alternatives=false&continue_straight={'true' if straight else 'false'}"
+           f"&radiuses=" + ";".join(str(int(r)) for r in radii))
+    for _ in range(2):
+        try:
+            j = _get(url)
+            time.sleep(0.25)
+            if j.get("code") == "Ok" and j.get("routes"):
+                return [[la, ln] for ln, la in j["routes"][0]["geometry"]["coordinates"]]
+            return None                       # NoSegment/NoRoute: tentar outra estratégia
+        except Exception as e:
+            print("osrm:", e)
+            time.sleep(2)
+    return None
+
+
+def _waypoints(sub):
+    """Cantos do desenho (is_corner=True) + pontos intermediários nas retas longas."""
+    out = [(sub[0], True)]
+    for a, b in zip(sub, sub[1:]):
+        n = int(_hav(a, b) // GAP)
+        for k in range(1, n + 1):
+            t = k / (n + 1)
+            out.append(([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], False))
+        out.append((b, True))
     return out
 
 
-def _snap_job(key, d, sig):
-    path, info = d["path"], "sem alinhamento"
-    try:
-        tf, info = _shift_for(d.get("frame") or key)
-        if tf:
-            path = _apply(path, tf)
-        _publish(key, sig, path, info)            # já mostra o desenho (alinhado, se deu)
-        raw = _densify(path)
-        final, good, total = [], 0, 0
-        for i in range(0, len(raw) - 1, 60):
-            chunk = raw[i:i + 61]
-            if len(chunk) < 2:
+def _windows(path):
+    """Fatias do desenho (compartilham o canto da ponta) com até WIN pontos de passagem."""
+    wins, s = [], 0
+    while s < len(path) - 1:
+        e = s + 1
+        while e < len(path) - 1 and len(_waypoints(path[s:e + 2])) <= WIN:
+            e += 1
+        wins.append(path[s:e + 1])
+        s = e
+    return wins
+
+
+def _cost(route, ref):
+    """(custo, aceitável). Mede o quanto a rota pelas ruas se afasta do desenho e vice-versa."""
+    d1 = sorted(_dist_to(ref, q) for q in _densify(route, 20))
+    p90 = d1[max(0, int(0.9 * len(d1)) - 1)]
+    d2 = max(_dist_to(route, q) for q in _densify(ref, 25))
+    ratio = _length(route) / max(_length(ref), 1)
+    cost = p90 + 0.5 * d2 + 40 * abs(math.log(max(ratio, 0.1)))
+    ok = p90 <= 110 and d2 <= 220 and 0.75 <= ratio <= 1.8
+    return cost, ok
+
+
+def _snap_window(ref):
+    """Melhor rota pelas ruas para uma fatia do desenho, ou None."""
+    wps = _waypoints(ref)
+    pts = [p for p, _ in wps]
+    best = None
+    for mult in (1.0, 2.0):
+        for straight in (True, False):
+            radii = [(80 if c else 50) * mult for _, c in wps]
+            r = _route_osrm(pts, radii, straight)
+            if not r or len(r) < 2:
+                continue
+            r = _tirar_esporas(r)
+            cost, ok = _cost(r, ref)
+            if ok:
+                return r, True
+            if best is None or cost < best[0]:
+                best = (cost, r)
+    if best and best[0] <= 300:               # imperfeita, mas ainda bem perto do desenho
+        return best[1], False
+    return None, False
+
+
+def _tirar_esporas(p, tol=6.0, maxloop=260.0):
+    """Remove 'esporas': a rota entra num ponto (ex.: parada em rua lateral) e volta pelo
+    mesmo caminho. Só apaga idas-e-voltas finas e curtas; contornos de quarteirão ficam."""
+    p = [list(q) for q in p]
+    i = 0
+    while i < len(p) - 2:
+        removed = False
+        acc = 0.0
+        for j in range(i + 1, min(len(p), i + 60)):
+            acc += _hav(p[j - 1], p[j])
+            if acc > maxloop:
                 break
-            total += 1
-            res = None
-            for radius in (40, 80):               # tenta colar; se não passar na conferência, tenta mais folga
-                try:
-                    out = _match_chunk(chunk, radius)
-                except Exception as e:
-                    print("osrm:", e)
-                    out = None
-                if out and len(out) > 2 and 0.85 <= _length(out) / max(_length(chunk), 1) <= 1.35 \
-                        and max(_dist_to(chunk, q) for q in out[::2]) <= 70:
-                    res = out
+            if j > i + 1 and _hav(p[i], p[j]) <= tol:
+                loop = p[i:j + 1]
+                far = max(range(len(loop)), key=lambda k: _hav(loop[0], loop[k]))
+                out, back = loop[:far + 1], loop[far:]
+                if all(_dist_to(out, q) <= tol for q in back):
+                    p = p[:i + 1] + p[j + 1:]
+                    removed = True
                     break
-            if res:
-                good += 1
-            final.extend(res or chunk)            # trecho que não colou fica como o desenho
-        info += f" · {good}/{total} trechos colados nas ruas"
+        if not removed:
+            i += 1
+    return p
+
+
+def _dedupe(p):
+    out = [p[0]]
+    for q in p[1:]:
+        if _hav(out[-1], q) > 0.5:
+            out.append(q)
+    return out
+
+
+def _snap_by_routing(path):
+    """-> (caminho final, trechos colados, total de trechos)."""
+    final, good, total = [], 0, 0
+    for ref in _windows(path):
+        total += 1
+        r, ok = _snap_window(ref)
+        if r:
+            good += 1
+            if not ok:
+                print("trecho com encaixe aproximado perto de", [round(x, 5) for x in ref[0]])
+        else:
+            print("trecho NÃO encaixado (mantido como desenho) perto de", [round(x, 5) for x in ref[0]])
+        seg = r or _densify(ref)
+        final.extend(seg)
+    return _dedupe(final), good, total
+
+
+def _snap_job(key, d, sig):
+    path, info = d["path"], "encaixando nas ruas…"
+    good = total = 0
+    try:
+        if ALIGN:
+            tf, info = _shift_for(d.get("frame") or key)
+            if tf:
+                path = _apply(path, tf)
+        _publish(key, sig, path, info)            # já mostra o desenho (tracejado) enquanto calcula
+        final, good, total = _snap_by_routing(path)
+        info = f"{good}/{total} trechos colados nas ruas" if good else "não foi possível acessar o OSRM"
         path = final or path
     except Exception as e:
         print("encaixe falhou:", key, e)
-        info += " · não colou nas ruas"
+        info = "não colou nas ruas"
     rev = (_SNAP.get(key) or {}).get("rev", 0) + 1
-    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": False, "info": info}
-    _cache_put(key, {"sig": sig, "path": path, "rev": rev, "info": info})
+    ok = bool(total) and good == total
+    # sem nenhum trecho colado (ex.: sem internet): não grava no cache e tenta de novo em 2 min
+    retry = 1e18 if good else time.time() + 120
+    _SNAP[key] = {"sig": sig, "path": path, "rev": rev, "busy": False, "info": info, "ok": ok, "retry": retry}
+    if good:
+        _cache_put(key, {"sig": sig, "path": path, "rev": rev, "info": info, "ok": ok})
 
 
 def _snapped(key, d):
-    """(caminho, revisão, info). Mostra o desenho na hora; o encaixe nas ruas chega depois, em segundo plano."""
-    sig = _md5(d["path"])
+    """(caminho, revisão, info, colado). Mostra o desenho na hora; o encaixe chega depois, em segundo plano."""
+    sig = _sig(d)
     st = _SNAP.get(key)
     if st is None:
         c = _cache_read().get(key)
         if c and c.get("sig") == sig:
-            st = _SNAP[key] = {**c, "busy": False}
-    if st and st.get("sig") == sig:
-        return st["path"], st.get("rev", 0), st.get("info", "")
-    _SNAP[key] = {"sig": sig, "path": d["path"], "rev": 0, "busy": True, "info": "ajustando…"}
+            st = _SNAP[key] = {**c, "busy": False, "retry": 1e18}
+    if st and st.get("sig") == sig and (st.get("busy") or time.time() < st.get("retry", 1e18)):
+        return st["path"], st.get("rev", 0), st.get("info", ""), bool(st.get("ok"))
+    rev0 = (st or {}).get("rev", 0)
+    _SNAP[key] = {"sig": sig, "path": d["path"], "rev": rev0, "busy": True, "info": "encaixando nas ruas…", "ok": False, "retry": 1e18}
     threading.Thread(target=_snap_job, args=(key, d, sig), daemon=True).start()
-    return d["path"], 0, "ajustando…"
+    return d["path"], rev0, "encaixando nas ruas…", False
 
 
 def line_routes(line):
@@ -674,12 +790,13 @@ def line_routes(line):
         key = f'{line["id"]}-{i}'
         c = _ROUTES.get(key, {})
         d = _drawn().get(key)
-        rev, info = 0, ""
+        rev, info, snapped = 0, "", True
         if d and len(d.get("path", [])) >= 2:                 # rota gravada em rotas_desenhadas.json
             c = {"ready": True}
             stops = d.get("stops", [])
+            snapped = True
             if d.get("snap"):
-                path, rev, info = _snapped(key, d)
+                path, rev, info, snapped = _snapped(key, d)
                 if len(stops) >= 2:                           # as paradas acompanham as pontas da rota
                     stops = [dict(stops[0], lat=path[0][0], lng=path[0][1]),
                              dict(stops[-1], lat=path[-1][0], lng=path[-1][1])]
@@ -696,6 +813,7 @@ def line_routes(line):
             "ready": bool(c.get("ready")),
             "rev": rev,
             "info": info,
+            "snapped": snapped,
         })
     return out
 
