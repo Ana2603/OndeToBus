@@ -120,7 +120,9 @@ VIEWBOX = "-52.97,-29.99,-52.86,-30.07"  # Cachoeira do Sul
 _GEO = {}      # endereço -> [lat, lng] ou None
 _ROUTES = {}   # chave -> {"path": [...], "stops": [...], "ready": True}
 _started = False
-CACHE_V = 3  # mude para forçar recalcular as rotas
+CACHE_V = 3  # versão do cache de geocodificação (endereço -> coordenada)
+ROUTE_V = 5  # mude para forçar recalcular as rotas (mantém as coordenadas já geocodificadas)
+USE_DRAWN = os.environ.get("ONDETOBUS_USE_DRAWN", "0") == "1"  # rotas_desenhadas.json (desenho manual) só se pedir
 
 
 def _load_cache():
@@ -129,14 +131,15 @@ def _load_cache():
         if data.get("v") != CACHE_V:
             return
         _GEO.update(data.get("geo", {}))
-        _ROUTES.update(data.get("routes", {}))
+        if data.get("rv") == ROUTE_V:
+            _ROUTES.update(data.get("routes", {}))
     except Exception:
         pass
 
 
 def _save_cache():
     try:
-        CACHE_FILE.write_text(json.dumps({"v": CACHE_V, "geo": _GEO, "routes": _ROUTES}), encoding="utf-8")
+        CACHE_FILE.write_text(json.dumps({"v": CACHE_V, "rv": ROUTE_V, "geo": _GEO, "routes": _ROUTES}), encoding="utf-8")
     except Exception:
         pass
 
@@ -235,7 +238,7 @@ def _build_route(key, route):
         pt = geocode(addr)
         if not pt:
             continue
-        if stops and stops[-1]["pt"] == pt:                # mesmo ponto repetido
+        if stops and _dist_km(stops[-1]["pt"], pt) < 0.04:   # mesmo ponto / quase colado
             continue
         stops.append({"label": addr, "pt": pt})
     _save_cache()
@@ -246,11 +249,12 @@ def _build_route(key, route):
         for _ in range(2):
             try:
                 coords = ";".join(f"{lng},{lat}" for lat, lng in pts)
-                url = ("https://router.project-osrm.org/route/v1/driving/" + coords +
+                url = (OSRM_URL + "/route/v1/driving/" + coords +
                        "?geometries=geojson&overview=full&continue_straight=true")
                 data = _get(url)
                 if data.get("code") == "Ok" and data.get("routes"):
                     path = [[la, ln] for ln, la in data["routes"][0]["geometry"]["coordinates"]]
+                    path = _dedupe(_tirar_esporas(path))
                     break
             except Exception:
                 time.sleep(2)
@@ -268,7 +272,7 @@ def _worker():
             key = f'{line["id"]}-{i}'
             if _ROUTES.get(key, {}).get("ready"):
                 continue
-            dr = _drawn()
+            dr = _drawn() if USE_DRAWN else {}
             if key in dr and not dr[key].get("snap"):
                 continue                     # já tem rota gravada: não perde tempo geocodificando
             try:
@@ -789,7 +793,7 @@ def line_routes(line):
     for i, r in enumerate(line.get("routes", [])):
         key = f'{line["id"]}-{i}'
         c = _ROUTES.get(key, {})
-        d = _drawn().get(key)
+        d = _drawn().get(key) if USE_DRAWN else None
         rev, info, snapped = 0, "", True
         if d and len(d.get("path", [])) >= 2:                 # rota gravada em rotas_desenhadas.json
             c = {"ready": True}
