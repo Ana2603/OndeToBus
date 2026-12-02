@@ -244,41 +244,55 @@ def _build_route(key, route):
     _save_cache()
     stops = _limpar(stops)
     pts = [s["pt"] for s in stops]
-    path = pts
+    path, ok = [], False
+    print(f"[rota {key}] {len(pts)} paradas geocodificadas de {len(route['addresses'])}")
     if len(pts) >= 2:
-        for _ in range(2):
+        coords = ";".join(f"{lng},{lat}" for lat, lng in pts)
+        url = (OSRM_URL + "/route/v1/driving/" + coords +
+               "?geometries=geojson&overview=full&continue_straight=true")
+        for _ in range(3):
             try:
-                coords = ";".join(f"{lng},{lat}" for lat, lng in pts)
-                url = (OSRM_URL + "/route/v1/driving/" + coords +
-                       "?geometries=geojson&overview=full&continue_straight=true")
                 data = _get(url)
                 if data.get("code") == "Ok" and data.get("routes"):
                     path = [[la, ln] for ln, la in data["routes"][0]["geometry"]["coordinates"]]
                     path = _dedupe(_tirar_esporas(path))
+                    ok = True
                     break
-            except Exception:
-                time.sleep(2)
+                print(f"[rota {key}] OSRM respondeu:", data.get("code"))
+            except Exception as e:
+                print(f"[rota {key}] OSRM falhou:", e)
+            time.sleep(3)
+    # sem o traçado das ruas, não mostra nada (nunca uma reta fora das ruas) e tenta de novo depois
     _ROUTES[key] = {
-        "path": path,
+        "path": path if ok else [],
         "stops": [{"name": s["label"], "lat": s["pt"][0], "lng": s["pt"][1]} for s in stops],
-        "ready": len(pts) >= 2,
+        "ready": ok,
     }
     _save_cache()
 
 
 def _worker():
-    for line in LINES:
-        for i, r in enumerate(line["routes"]):
-            key = f'{line["id"]}-{i}'
-            if _ROUTES.get(key, {}).get("ready"):
-                continue
-            dr = _drawn() if USE_DRAWN else {}
-            if key in dr and not dr[key].get("snap"):
-                continue                     # já tem rota gravada: não perde tempo geocodificando
-            try:
-                _build_route(key, r)
-            except Exception:
-                pass
+    # Repete (a cada 30 s) até todas as rotas ficarem prontas: se o Nominatim/OSRM
+    # falhar ou demorar na 1ª vez, não fica "carregando" para sempre.
+    while True:
+        faltam = False
+        for line in LINES:
+            for i, r in enumerate(line["routes"]):
+                key = f'{line["id"]}-{i}'
+                if _ROUTES.get(key, {}).get("ready"):
+                    continue
+                dr = _drawn() if USE_DRAWN else {}
+                if key in dr and not dr[key].get("snap"):
+                    continue                     # já tem rota gravada: não perde tempo geocodificando
+                try:
+                    _build_route(key, r)
+                except Exception as e:
+                    print(f"[rota {key}] erro:", e)
+                if not _ROUTES.get(key, {}).get("ready"):
+                    faltam = True
+        if not faltam:
+            return
+        time.sleep(30)
 
 
 def start_routes():
