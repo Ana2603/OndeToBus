@@ -15,6 +15,8 @@ import threading
 import urllib.parse
 from pathlib import Path
 from flask import Flask, jsonify, request, g, render_template, send_from_directory
+import functools
+print = functools.partial(print, flush=True)  # o Render só mostra o log se a saída for descarregada na hora
 
 BASE_DIR = Path(__file__).parent
 DB_PATH = Path(os.environ.get("DB_PATH", BASE_DIR / "onibus.db"))
@@ -203,6 +205,8 @@ def geocode(addr):
     if not res:
         res = _try(_nominatim, {**base, "street": rua})
     _GEO[addr] = res
+    if not res:
+        print(f"[geocode] NÃO achou: {addr}")
     return res
 
 
@@ -274,6 +278,7 @@ def _build_route(key, route):
 def _worker():
     # Repete (a cada 30 s) até todas as rotas ficarem prontas: se o Nominatim/OSRM
     # falhar ou demorar na 1ª vez, não fica "carregando" para sempre.
+    print("[rotas] iniciando montagem das rotas (geocodificação + OSRM)")
     while True:
         faltam = False
         for line in LINES:
@@ -291,6 +296,7 @@ def _worker():
                 if not _ROUTES.get(key, {}).get("ready"):
                     faltam = True
         if not faltam:
+            print("[rotas] todas as rotas prontas")
             return
         time.sleep(30)
 
