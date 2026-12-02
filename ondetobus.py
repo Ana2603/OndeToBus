@@ -122,7 +122,7 @@ _ROUTES = {}   # chave -> {"path": [...], "stops": [...], "ready": True}
 _started = False
 CACHE_V = 3  # versão do cache de geocodificação (endereço -> coordenada)
 ROUTE_V = 5  # mude para forçar recalcular as rotas (mantém as coordenadas já geocodificadas)
-USE_DRAWN = os.environ.get("ONDETOBUS_USE_DRAWN", "1") == "1"  # rotas_desenhadas.json: aparece na hora (sem depender de Nominatim/OSRM). Use "0" para geocodificar os endereços
+USE_DRAWN = os.environ.get("ONDETOBUS_USE_DRAWN", "0") == "1"  # rotas_desenhadas.json (desenho manual) só se pedir
 
 
 def _load_cache():
@@ -273,8 +273,8 @@ def _worker():
             if _ROUTES.get(key, {}).get("ready"):
                 continue
             dr = _drawn() if USE_DRAWN else {}
-            if key in dr and (not dr[key].get("snap") or not ALIGN):
-                continue                     # já tem rota gravada: não precisa geocodificar (só o ALIGN usa isso como referência)
+            if key in dr and not dr[key].get("snap"):
+                continue                     # já tem rota gravada: não perde tempo geocodificando
             try:
                 _build_route(key, r)
             except Exception:
